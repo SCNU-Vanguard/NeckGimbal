@@ -4,10 +4,8 @@
 /* === MODULE MANIFEST V2 ===
 module_description: 两轴云台与 J4310 升降脖子一体化控制模块（含 DM 使能状态机与缩头归中安全联锁）/ Integrated 2-axis gimbal and J4310 lifting neck controller with DM enable FSM and retract-centering interlock
 depends:
-- id: QDU-Robomaster/Motor
-  ref: same-or-dev
-- id: QDU-Robomaster/CMD
-  ref: same-or-dev
+- QDU-Robomaster/Motor@same-or-dev
+- QDU-Robomaster/CMD@same-or-dev
 === END MANIFEST === */
 // clang-format on
 
@@ -29,106 +27,162 @@ depends:
 #include "timebase.hpp"
 #include "transform.hpp"
 
+/// NeckGimbal 配置参数 / Configuration parameters for NeckGimbal
 struct NeckGimbalParam
 {
-  LibXR::PID<float>::Param pid_yaw_angle = {.k = 1.0f,
-                                            .p = 12.0f,
-                                            .i = 0.0f,
-                                            .d = 0.004f,
-                                            .i_limit = 0.0f,
-                                            .out_limit = 10.0f,
-                                            .cycle = true};
-  LibXR::PID<float>::Param pid_yaw_omega = {.k = 1.0f,
-                                            .p = 0.71f,
-                                            .i = 4.5f,
-                                            .d = 0.0f,
-                                            .i_limit = 0.333f,
-                                            .out_limit = 2.2f,
-                                            .cycle = false};
-  LibXR::PID<float>::Param pid_pit_angle = {.k = 1.0f,
-                                            .p = 18.0f,
-                                            .i = 0.0f,
-                                            .d = 0.003f,
-                                            .i_limit = 0.0f,
-                                            .out_limit = 10.0f,
-                                            .cycle = false};
-  LibXR::PID<float>::Param pid_pit_omega = {.k = 1.0f,
-                                            .p = 0.85f,
-                                            .i = 7.0f,
-                                            .d = 0.0f,
-                                            .i_limit = 0.357f,
-                                            .out_limit = 2.5f,
-                                            .cycle = false};
-  LibXR::PID<float>::Param pid_neck_angle = {.k = 1.0f,
-                                             .p = 13.5f,
-                                             .i = 0.0f,
-                                             .d = 0.035f,
-                                             .i_limit = 0.0f,
-                                             .out_limit = 10.0f,
-                                             .cycle = false};
-  LibXR::PID<float>::Param pid_neck_omega = {.k = 1.0f,
-                                             .p = 3.6f,
-                                             .i = 30.0f,
-                                             .d = 0.0f,
-                                             .i_limit = 0.1f,
-                                             .out_limit = 4.0f,
-                                             .cycle = false};
+  LibXR::PID<float>::Param pid_yaw_angle = {
+      .k = 1.0f,
+      .p = 12.0f,
+      .i = 0.0f,
+      .d = 0.004f,
+      .i_limit = 0.0f,
+      .out_limit = 10.0f,
+      .cycle = true};  ///< Yaw 角度外环 PID / Yaw outer angle PID
+  LibXR::PID<float>::Param pid_yaw_omega = {
+      .k = 1.0f,
+      .p = 0.71f,
+      .i = 4.5f,
+      .d = 0.0f,
+      .i_limit = 0.333f,
+      .out_limit = 2.2f,
+      .cycle = false};  ///< Yaw 角速度内环 PID / Yaw inner angular velocity PID
+  LibXR::PID<float>::Param pid_pit_angle = {
+      .k = 1.0f,
+      .p = 18.0f,
+      .i = 0.0f,
+      .d = 0.003f,
+      .i_limit = 0.0f,
+      .out_limit = 10.0f,
+      .cycle = false};  ///< Pitch 角度外环 PID / Pitch outer angle PID
+  LibXR::PID<float>::Param pid_pit_omega = {
+      .k = 1.0f,
+      .p = 0.85f,
+      .i = 7.0f,
+      .d = 0.0f,
+      .i_limit = 0.357f,
+      .out_limit = 2.5f,
+      .cycle = false};  ///< Pitch 角速度内环 PID / Pitch inner angular velocity PID
+  LibXR::PID<float>::Param pid_neck_angle = {
+      .k = 1.0f,
+      .p = 13.5f,
+      .i = 0.0f,
+      .d = 0.035f,
+      .i_limit = 0.0f,
+      .out_limit = 10.0f,
+      .cycle = false};  ///< Neck 位置外环 PID / Neck outer position PID
+  LibXR::PID<float>::Param pid_neck_omega = {
+      .k = 1.0f,
+      .p = 3.6f,
+      .i = 30.0f,
+      .d = 0.0f,
+      .i_limit = 0.1f,
+      .out_limit = 4.0f,
+      .cycle = false};  ///< Neck 速度内环 PID / Neck inner velocity PID
 
-  float yaw_zero = 0.0f;
-  float pit_zero = 0.0f;
-  float pit_max_angle = 0.11f;
-  float pit_min_angle = -0.35f;
-  float level_pitch = -0.058268439f;
+  float yaw_zero = 0.0f;  ///< Yaw 机械零点 (rad) / Yaw mechanical zero angle (rad)
+  float pit_zero = 0.0f;  ///< Pitch 机械零点 (rad) / Pitch mechanical zero angle (rad)
+  float pit_max_angle =
+      0.11f;  ///< Pitch 仰角上限 (rad) / Pitch max elevation limit (rad)
+  float pit_min_angle =
+      -0.35f;  ///< Pitch 俯角下限 (rad) / Pitch min depression limit (rad)
+  float level_pitch = -0.058268439f;  ///< 归中/缩头时的水平 Pitch (rad) / Leveled Pitch
+                                      ///< target during centering/shrink (rad)
 
-  float neck_stretch_pos = 0.0f;
-  float neck_shrink_pos = 0.8f;
-  float neck_angle_upper = 0.20f;
-  float neck_angle_lower = -0.23f;
-  float neck_pit_tolerance = 0.03f;
-  float yaw_center_upper = 0.131f;
-  float yaw_center_lower = -0.07f;
+  float neck_stretch_pos =
+      0.0f;  ///< 伸头位置目标 (rad) / Neck extended target position (rad)
+  float neck_shrink_pos =
+      0.8f;  ///< 缩头位置目标 (rad) / Neck retracted target position (rad)
+  float neck_angle_upper =
+      0.20f;  ///< 伸出到位判定上限 (rad) / Upper angle bound for neck_extended (rad)
+  float neck_angle_lower =
+      -0.23f;  ///< 伸出到位判定下限 (rad) / Lower angle bound for neck_extended (rad)
+  float neck_pit_tolerance =
+      0.03f;  ///< Pitch 到位/允许容差 (rad) / Pitch tolerance for interlock window (rad)
+  float yaw_center_upper =
+      0.131f;  ///< Yaw 归中窗口上限 (rad) / Upper Yaw bound for centering window (rad)
+  float yaw_center_lower =
+      -0.07f;  ///< Yaw 归中窗口下限 (rad) / Lower Yaw bound for centering window (rad)
 
-  float yaw_center_rate = 3.0f;
-  float neck_ramp_rate = 3.0f;
-  float manual_yaw_rate = 3.96f;
-  float manual_pit_rate = 1.32f;
-  float ai_yaw_rate = 8.0f;
-  float ai_pit_rate = 2.5f;
-  float ai_yaw_safe_gate = 1.5708f;
-  float ai_ff_omega_limit = 8.0f;
+  float yaw_center_rate =
+      3.0f;  ///< Yaw 归中斜坡速率 (rad/s) / Yaw centering ramp rate (rad/s)
+  float neck_ramp_rate =
+      3.0f;  ///< 升降脖子斜坡速率 (rad/s) / Neck motion ramp rate (rad/s)
+  float manual_yaw_rate =
+      3.96f;  ///< 手操 Yaw 最大速率 (rad/s) / Manual Yaw rate scale (rad/s)
+  float manual_pit_rate =
+      1.32f;  ///< 手操 Pitch 最大速率 (rad/s) / Manual Pitch rate scale (rad/s)
+  float ai_yaw_rate =
+      8.0f;  ///< 自瞄 Yaw 追踪限速 (rad/s) / AI Yaw tracking slew rate limit (rad/s)
+  float ai_pit_rate =
+      2.5f;  ///< 自瞄 Pitch 追踪限速 (rad/s) / AI Pitch tracking slew rate limit (rad/s)
+  float ai_yaw_safe_gate =
+      1.5708f;  ///< 自瞄 Yaw 跳变安全门限 (rad) / AI Yaw innovation safety gate (rad)
+  float ai_ff_omega_limit = 8.0f;  ///< 自瞄前馈角速度限幅 (rad/s) / AI feedforward
+                                   ///< angular velocity clamp (rad/s)
 
-  bool pit_imu_reverse = false;
-  bool yaw_imu_reverse = false;
-  uint32_t interlock_timeout_ms = 5000U;
+  bool pit_imu_reverse =
+      false;  ///< 是否反转 Pitch IMU 符号 / Reverse Pitch IMU feedback sign
+  bool yaw_imu_reverse =
+      false;  ///< 是否反转 Yaw IMU 符号 / Reverse Yaw IMU feedback sign
+  uint32_t interlock_timeout_ms =
+      5000U;  ///< 伸/缩脖子联锁超时 (ms) / Neck extend/retract interlock timeout (ms)
 
-  const char* gimbal_cmd_topic = "gimbal_cmd";
-  const char* gimbal_euler_topic = "gimbal_euler";
-  const char* gimbal_gyro_topic = "gimbal_gyro";
-  const char* yaw_angle_topic = "yawmotor_angle";
-  const char* pit_angle_topic = "pitchmotor_angle";
-  const char* neck_ext_topic = "neck_extended";
+  const char* gimbal_cmd_topic =
+      "gimbal_cmd";  ///< 订阅云台控制指令 Topic / Subscribed gimbal command topic
+  const char* gimbal_euler_topic =
+      "gimbal_euler";  ///< 订阅云台欧拉角 Topic / Subscribed gimbal Euler topic
+  const char* gimbal_gyro_topic =
+      "gimbal_gyro";  ///< 订阅云台陀螺仪 Topic / Subscribed gimbal gyro topic
+  const char* yaw_angle_topic = "yawmotor_angle";  ///< 发布 Yaw 相对零点角度 Topic /
+                                                   ///< Published Yaw relative angle topic
+  const char* pit_angle_topic =
+      "pitchmotor_angle";  ///< 发布 Pitch 相对零点角度 Topic / Published Pitch relative
+                           ///< angle topic
+  const char* neck_ext_topic = "neck_extended";  ///< 发布脖子伸出就绪标志 Topic /
+                                                 ///< Published neck-extended state topic
 
-  LibXR::Thread::Priority thread_priority = LibXR::Thread::Priority::HIGH;
+  LibXR::Thread::Priority thread_priority =
+      LibXR::Thread::Priority::HIGH;  ///< 控制线程优先级 / Control thread priority
 };
 
 /**
- * @brief 两轴云台 + 升降脖子一体化模块。
- *        Yaw (DM6006) + Pitch (DM6220) + Neck (DM4310)，运行在固定 1 ms 周期线程。
+ * @brief 两轴云台与 J4310 升降脖子一体化控制模块
+ *        Integrated 2-axis gimbal and J4310 lifting neck controller module
+ * @note 1 ms 固定周期执行串级 PID、DM 电机状态机及缩颈联锁（先放平 Pitch 并使 Yaw
+ * 回中，再允许缩颈）。 Runs a 1 ms periodic cascade PID, DM motor state FSM, and retract
+ * interlock (level Pitch + center Yaw before retracting).
  */
 class NeckGimbal
 {
  public:
+  /// 模块参数结构体别名 / Module parameter struct alias
   using Param = NeckGimbalParam;
 
+  /// 云台与升降脖子工作模式 / Gimbal and lifting neck operating modes
   enum class Mode : uint8_t
   {
-    RELAX = 0,   ///< 全部失能放松（左拨杆急停锁存）
-    NORMAL = 1,  ///< 正常操控 / 自瞄（要求脖子伸出到位）
-    STRETCH = 2, ///< 伸头并回水平/归中
-    SHRINK = 3,  ///< 缩头（强制先平 Pitch 再 Yaw 归中，进入零位窗后缩脖子）
-    ENABLE = 4,  ///< 解除左拨杆急停，恢复右拨杆目标模式
+    RELAX =
+        0,  ///< 全部失能放松（左拨杆急停锁存）/ Relax all motors (left-switch kill latch)
+    NORMAL = 1,  ///< 正常手操或自瞄（须脖子伸出到位）/ Normal manual or AI control
+                 ///< (requires neck extended)
+    STRETCH =
+        2,  ///< 伸头并回水平/归中 / Extend neck while leveling Pitch and centering Yaw
+    SHRINK = 3,  ///< 缩头（须 Pitch 放平且 Yaw 入窗）/ Retract neck (requires Pitch
+                 ///< leveled and Yaw centered)
+    ENABLE = 4,  ///< 解除急停锁存并恢复右拨杆模式 / Clear kill latch and restore desired
+                 ///< right-switch mode
   };
 
+  /**
+   * @brief 构造 NeckGimbal，注册事件回调并创建 1 ms 控制线程
+   *        Construct NeckGimbal, bind mode/CMD events, and spawn the 1 ms control thread
+   * @param motor_yaw Yaw 轴电机引用 / Yaw motor reference
+   * @param motor_pit Pitch 轴电机引用 / Pitch motor reference
+   * @param motor_neck 升降脖子电机引用 / Lifting neck motor reference
+   * @param cmd 指令仲裁模块引用 / CMD arbitration module reference
+   * @param task_stack_depth 控制线程栈深度 (bytes) / Control thread stack depth (bytes)
+   * @param param 控制器参数配置 / Controller parameter configuration
+   */
   NeckGimbal(Motor& motor_yaw, Motor& motor_pit, Motor& motor_neck, CMD& cmd,
              uint32_t task_stack_depth = 2048U, const Param& param = Param{})
       : motor_yaw_(motor_yaw),
@@ -142,10 +196,8 @@ class NeckGimbal
         pid_pit_omega_(param.pid_pit_omega),
         pid_neck_angle_(param.pid_neck_angle),
         pid_neck_omega_(param.pid_neck_omega),
-        topic_yaw_angle_(
-            LibXR::Topic::CreateTopic<float>(param.yaw_angle_topic)),
-        topic_pit_angle_(
-            LibXR::Topic::CreateTopic<float>(param.pit_angle_topic)),
+        topic_yaw_angle_(LibXR::Topic::CreateTopic<float>(param.yaw_angle_topic)),
+        topic_pit_angle_(LibXR::Topic::CreateTopic<float>(param.pit_angle_topic)),
         topic_neck_ext_(LibXR::Topic::CreateTopic<bool>(param.neck_ext_topic))
   {
     auto lost_cb = LibXR::Callback<uint32_t>::Create(
@@ -178,8 +230,14 @@ class NeckGimbal
                    param_.thread_priority);
   }
 
+  /// 获取模式事件端口（供 EventBinder 绑定）/ Get event port for EventBinder
   LibXR::Event& GetEvent() { return gimbal_event_; }
 
+  /**
+   * @brief 请求切换云台工作模式（RELAX 具最高优先级锁存）
+   *        Request a gimbal mode change (RELAX acts as a kill latch until ENABLE)
+   * @param mode 目标模式或 ENABLE/RELAX 控制事件 / Target mode or ENABLE/RELAX event
+   */
   void SetMode(Mode mode)
   {
     LibXR::Mutex::LockGuard lock(mutex_);
@@ -213,7 +271,11 @@ class NeckGimbal
     }
   }
 
+  /// 查询当前是否处于脖子伸出且云台可控状态 / Query whether the neck is currently
+  /// extended
   bool IsNeckExtended() const { return neck_extended_; }
+
+  /// 监控周期空钩子 / Periodic monitor hook
   void OnMonitor() {}
 
  private:
@@ -268,8 +330,7 @@ class NeckGimbal
 
   void RunLoop()
   {
-    LibXR::Topic::ASyncSubscriber<CMD::GimbalCMD> cmd_suber(
-        param_.gimbal_cmd_topic);
+    LibXR::Topic::ASyncSubscriber<CMD::GimbalCMD> cmd_suber(param_.gimbal_cmd_topic);
     LibXR::Topic::ASyncSubscriber<LibXR::EulerAngle<float>> euler_suber(
         param_.gimbal_euler_topic);
     LibXR::Topic::ASyncSubscriber<Eigen::Matrix<float, 3, 1>> gyro_suber(
@@ -326,14 +387,10 @@ class NeckGimbal
       const auto& fb_pit = motor_pit_.GetFeedback();
       const auto& fb_neck = motor_neck_.GetFeedback();
 
-      const float ins_yaw =
-          param_.yaw_imu_reverse ? -euler_.Yaw() : euler_.Yaw();
-      const float ins_pit =
-          param_.pit_imu_reverse ? -euler_.Pitch() : euler_.Pitch();
-      const float ins_yaw_gyro =
-          param_.yaw_imu_reverse ? -gyro_.z() : gyro_.z();
-      const float ins_pit_gyro =
-          param_.pit_imu_reverse ? -gyro_.y() : gyro_.y();
+      const float ins_yaw = param_.yaw_imu_reverse ? -euler_.Yaw() : euler_.Yaw();
+      const float ins_pit = param_.pit_imu_reverse ? -euler_.Pitch() : euler_.Pitch();
+      const float ins_yaw_gyro = param_.yaw_imu_reverse ? -gyro_.z() : gyro_.z();
+      const float ins_pit_gyro = param_.pit_imu_reverse ? -gyro_.y() : gyro_.y();
 
       float yaw_rel = WrapPi(fb_yaw.position - param_.yaw_zero);
       float pit_rel = WrapPi(fb_pit.position - param_.pit_zero);
@@ -344,23 +401,20 @@ class NeckGimbal
           has_euler && ((now_us - last_euler_us).ToMillisecond() <= 100U);
       const bool gyro_fresh =
           has_gyro && ((now_us - last_gyro_us).ToMillisecond() <= 100U);
-      const bool ins_valid = euler_fresh && gyro_fresh &&
-                             std::isfinite(ins_yaw) &&
-                             std::isfinite(ins_pit) &&
-                             std::isfinite(ins_yaw_gyro) &&
+      const bool ins_valid = euler_fresh && gyro_fresh && std::isfinite(ins_yaw) &&
+                             std::isfinite(ins_pit) && std::isfinite(ins_yaw_gyro) &&
                              std::isfinite(ins_pit_gyro);
       const bool motors_valid =
           yaw_ok && pit_ok && neck_ok && std::isfinite(fb_yaw.position) &&
           std::isfinite(fb_pit.position) && std::isfinite(fb_neck.position);
 
-      const bool yaw_centered = (yaw_rel > param_.yaw_center_lower) &&
-                                (yaw_rel < param_.yaw_center_upper);
-      bool neck_ext_now =
-          motors_valid && ins_valid &&
-          (fb_neck.position > param_.neck_angle_lower) &&
-          (fb_neck.position < param_.neck_angle_upper) &&
-          (ins_pit > param_.pit_min_angle - param_.neck_pit_tolerance) &&
-          (ins_pit < param_.pit_max_angle + param_.neck_pit_tolerance);
+      const bool yaw_centered =
+          (yaw_rel > param_.yaw_center_lower) && (yaw_rel < param_.yaw_center_upper);
+      bool neck_ext_now = motors_valid && ins_valid &&
+                          (fb_neck.position > param_.neck_angle_lower) &&
+                          (fb_neck.position < param_.neck_angle_upper) &&
+                          (ins_pit > param_.pit_min_angle - param_.neck_pit_tolerance) &&
+                          (ins_pit < param_.pit_max_angle + param_.neck_pit_tolerance);
 
       neck_extended_ = neck_ext_now;
       topic_neck_ext_.Publish(neck_ext_now);
@@ -374,8 +428,7 @@ class NeckGimbal
         mode_changed_ = false;
       }
 
-      const bool allow_enable =
-          (mode_now != Mode::RELAX) && motors_valid && ins_valid;
+      const bool allow_enable = (mode_now != Mode::RELAX) && motors_valid && ins_valid;
 
       if (!allow_enable)
       {
@@ -421,9 +474,8 @@ class NeckGimbal
         yaw_center_ramp_init_ = false;
         neck_ramp_target_ = param_.neck_stretch_pos;
 
-        const bool ai_active =
-            (cmd_.GetCtrlMode() == CMD::Mode::CMD_AUTO_CTRL) &&
-            cmd_.GetAIGimbalStatus() && neck_ext_now;
+        const bool ai_active = (cmd_.GetCtrlMode() == CMD::Mode::CMD_AUTO_CTRL) &&
+                               cmd_.GetAIGimbalStatus() && neck_ext_now;
 
         if (ai_active != was_ai)
         {
@@ -449,14 +501,12 @@ class NeckGimbal
 
               if (std::isfinite(cmd_data_.yaw_dot))
               {
-                ff_yaw_omega = std::clamp(cmd_data_.yaw_dot,
-                                          -param_.ai_ff_omega_limit,
+                ff_yaw_omega = std::clamp(cmd_data_.yaw_dot, -param_.ai_ff_omega_limit,
                                           param_.ai_ff_omega_limit);
               }
               if (std::isfinite(cmd_data_.pit_dot))
               {
-                ff_pit_omega = std::clamp(cmd_data_.pit_dot,
-                                          -param_.ai_ff_omega_limit,
+                ff_pit_omega = std::clamp(cmd_data_.pit_dot, -param_.ai_ff_omega_limit,
                                           param_.ai_ff_omega_limit);
               }
             }
@@ -473,15 +523,14 @@ class NeckGimbal
           }
         }
 
-        target_pit_ =
-            std::clamp(target_pit_, param_.pit_min_angle, param_.pit_max_angle);
+        target_pit_ = std::clamp(target_pit_, param_.pit_min_angle, param_.pit_max_angle);
         target_yaw_ = ins_yaw + WrapPi(target_yaw_ - ins_yaw);
       }
       else
       {
         was_ai = false;
-        target_pit_ = std::clamp(param_.level_pitch, param_.pit_min_angle,
-                                 param_.pit_max_angle);
+        target_pit_ =
+            std::clamp(param_.level_pitch, param_.pit_min_angle, param_.pit_max_angle);
 
         if (!yaw_center_ramp_init_)
         {
@@ -491,15 +540,13 @@ class NeckGimbal
 
         const float center_delta = WrapPi(yaw_rel - yaw_center_ramp_val_);
         const float center_step = param_.yaw_center_rate * dt;
-        yaw_center_ramp_val_ +=
-            std::clamp(center_delta, -center_step, center_step);
+        yaw_center_ramp_val_ += std::clamp(center_delta, -center_step, center_step);
         target_yaw_ = ins_yaw + WrapPi(-yaw_center_ramp_val_);
 
         const bool pit_leveled =
             std::fabs(ins_pit - target_pit_) < param_.neck_pit_tolerance;
         const uint32_t elapsed_ms =
-            (LibXR::Timebase::GetMilliseconds() - interlock_start_ms_)
-                .ToMillisecond();
+            (LibXR::Timebase::GetMilliseconds() - interlock_start_ms_).ToMillisecond();
         if (elapsed_ms > param_.interlock_timeout_ms)
         {
           neck_ramp_target_ = neck_ramp_val_;
@@ -528,30 +575,25 @@ class NeckGimbal
       const float neck_step = param_.neck_ramp_rate * dt;
       neck_ramp_val_ += std::clamp(neck_delta, -neck_step, neck_step);
 
-      // 串级 PID 计算
-      const float yaw_omega_sp = std::clamp(
-          pid_yaw_angle_.Calculate(target_yaw_, ins_yaw, dt) + ff_yaw_omega,
-          -param_.pid_yaw_angle.out_limit, param_.pid_yaw_angle.out_limit);
-      const float yaw_torque =
-          pid_yaw_omega_.Calculate(yaw_omega_sp, ins_yaw_gyro, dt);
+      // 串级 PID 计算 / Cascade PID evaluation
+      const float yaw_omega_sp =
+          std::clamp(pid_yaw_angle_.Calculate(target_yaw_, ins_yaw, dt) + ff_yaw_omega,
+                     -param_.pid_yaw_angle.out_limit, param_.pid_yaw_angle.out_limit);
+      const float yaw_torque = pid_yaw_omega_.Calculate(yaw_omega_sp, ins_yaw_gyro, dt);
 
-      const float pit_omega_sp = std::clamp(
-          pid_pit_angle_.Calculate(target_pit_, ins_pit, dt) + ff_pit_omega,
-          -param_.pid_pit_angle.out_limit, param_.pid_pit_angle.out_limit);
-      const float pit_torque =
-          pid_pit_omega_.Calculate(pit_omega_sp, ins_pit_gyro, dt);
+      const float pit_omega_sp =
+          std::clamp(pid_pit_angle_.Calculate(target_pit_, ins_pit, dt) + ff_pit_omega,
+                     -param_.pid_pit_angle.out_limit, param_.pid_pit_angle.out_limit);
+      const float pit_torque = pid_pit_omega_.Calculate(pit_omega_sp, ins_pit_gyro, dt);
 
       const float neck_omega_sp =
           pid_neck_angle_.Calculate(neck_ramp_val_, fb_neck.position, dt);
       const float neck_torque =
           pid_neck_omega_.Calculate(neck_omega_sp, fb_neck.omega, dt);
 
-      DriveDMMotor(motor_yaw_, fb_yaw, yaw_torque, pid_yaw_angle_,
-                   pid_yaw_omega_);
-      DriveDMMotor(motor_pit_, fb_pit, pit_torque, pid_pit_angle_,
-                   pid_pit_omega_);
-      DriveDMMotor(motor_neck_, fb_neck, neck_torque, pid_neck_angle_,
-                   pid_neck_omega_);
+      DriveDMMotor(motor_yaw_, fb_yaw, yaw_torque, pid_yaw_angle_, pid_yaw_omega_);
+      DriveDMMotor(motor_pit_, fb_pit, pit_torque, pid_pit_angle_, pid_pit_omega_);
+      DriveDMMotor(motor_neck_, fb_neck, neck_torque, pid_neck_angle_, pid_neck_omega_);
 
       LibXR::Thread::SleepUntil(last_wake, 1);
     }
