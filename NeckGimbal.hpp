@@ -1,0 +1,598 @@
+#pragma once
+
+// clang-format off
+/* === MODULE MANIFEST V2 ===
+module_description: 两轴云台与 J4310 升降脖子一体化控制模块（含 DM 使能状态机与缩头归中安全联锁）/ Integrated 2-axis gimbal and J4310 lifting neck controller with DM enable FSM and retract-centering interlock
+depends:
+- id: QDU-Robomaster/Motor
+  ref: same-or-dev
+- id: QDU-Robomaster/CMD
+  ref: same-or-dev
+=== END MANIFEST === */
+// clang-format on
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+#include "CMD.hpp"
+#include "Motor.hpp"
+#include "cycle_value.hpp"
+#include "event.hpp"
+#include "libxr_def.hpp"
+#include "libxr_time.hpp"
+#include "logger.hpp"
+#include "message.hpp"
+#include "mutex.hpp"
+#include "pid.hpp"
+#include "thread.hpp"
+#include "timebase.hpp"
+#include "transform.hpp"
+
+struct NeckGimbalParam
+{
+  LibXR::PID<float>::Param pid_yaw_angle = {.k = 1.0f,
+                                            .p = 12.0f,
+                                            .i = 0.0f,
+                                            .d = 0.004f,
+                                            .i_limit = 0.0f,
+                                            .out_limit = 10.0f,
+                                            .cycle = true};
+  LibXR::PID<float>::Param pid_yaw_omega = {.k = 1.0f,
+                                            .p = 0.71f,
+                                            .i = 4.5f,
+                                            .d = 0.0f,
+                                            .i_limit = 0.333f,
+                                            .out_limit = 2.2f,
+                                            .cycle = false};
+  LibXR::PID<float>::Param pid_pit_angle = {.k = 1.0f,
+                                            .p = 18.0f,
+                                            .i = 0.0f,
+                                            .d = 0.003f,
+                                            .i_limit = 0.0f,
+                                            .out_limit = 10.0f,
+                                            .cycle = false};
+  LibXR::PID<float>::Param pid_pit_omega = {.k = 1.0f,
+                                            .p = 0.85f,
+                                            .i = 7.0f,
+                                            .d = 0.0f,
+                                            .i_limit = 0.357f,
+                                            .out_limit = 2.5f,
+                                            .cycle = false};
+  LibXR::PID<float>::Param pid_neck_angle = {.k = 1.0f,
+                                             .p = 13.5f,
+                                             .i = 0.0f,
+                                             .d = 0.035f,
+                                             .i_limit = 0.0f,
+                                             .out_limit = 10.0f,
+                                             .cycle = false};
+  LibXR::PID<float>::Param pid_neck_omega = {.k = 1.0f,
+                                             .p = 3.6f,
+                                             .i = 30.0f,
+                                             .d = 0.0f,
+                                             .i_limit = 0.1f,
+                                             .out_limit = 4.0f,
+                                             .cycle = false};
+
+  float yaw_zero = 0.0f;
+  float pit_zero = 0.0f;
+  float pit_max_angle = 0.11f;
+  float pit_min_angle = -0.35f;
+  float level_pitch = -0.058268439f;
+
+  float neck_stretch_pos = 0.0f;
+  float neck_shrink_pos = 0.8f;
+  float neck_angle_upper = 0.20f;
+  float neck_angle_lower = -0.23f;
+  float neck_pit_tolerance = 0.03f;
+  float yaw_center_upper = 0.131f;
+  float yaw_center_lower = -0.07f;
+
+  float yaw_center_rate = 3.0f;
+  float neck_ramp_rate = 3.0f;
+  float manual_yaw_rate = 3.96f;
+  float manual_pit_rate = 1.32f;
+  float ai_yaw_rate = 8.0f;
+  float ai_pit_rate = 2.5f;
+  float ai_yaw_safe_gate = 1.5708f;
+  float ai_ff_omega_limit = 8.0f;
+
+  bool pit_imu_reverse = false;
+  bool yaw_imu_reverse = false;
+  uint32_t interlock_timeout_ms = 5000U;
+
+  const char* gimbal_cmd_topic = "gimbal_cmd";
+  const char* gimbal_euler_topic = "gimbal_euler";
+  const char* gimbal_gyro_topic = "gimbal_gyro";
+  const char* yaw_angle_topic = "yawmotor_angle";
+  const char* pit_angle_topic = "pitchmotor_angle";
+  const char* neck_ext_topic = "neck_extended";
+
+  LibXR::Thread::Priority thread_priority = LibXR::Thread::Priority::HIGH;
+};
+
+/**
+ * @brief 两轴云台 + 升降脖子一体化模块。
+ *        Yaw (DM6006) + Pitch (DM6220) + Neck (DM4310)，运行在固定 1 ms 周期线程。
+ */
+class NeckGimbal
+{
+ public:
+  using Param = NeckGimbalParam;
+
+  enum class Mode : uint8_t
+  {
+    RELAX = 0,   ///< 全部失能放松（左拨杆急停锁存）
+    NORMAL = 1,  ///< 正常操控 / 自瞄（要求脖子伸出到位）
+    STRETCH = 2, ///< 伸头并回水平/归中
+    SHRINK = 3,  ///< 缩头（强制先平 Pitch 再 Yaw 归中，进入零位窗后缩脖子）
+    ENABLE = 4,  ///< 解除左拨杆急停，恢复右拨杆目标模式
+  };
+
+  NeckGimbal(Motor& motor_yaw, Motor& motor_pit, Motor& motor_neck, CMD& cmd,
+             uint32_t task_stack_depth = 2048U, const Param& param = Param{})
+      : motor_yaw_(motor_yaw),
+        motor_pit_(motor_pit),
+        motor_neck_(motor_neck),
+        cmd_(cmd),
+        param_(param),
+        pid_yaw_angle_(param.pid_yaw_angle),
+        pid_yaw_omega_(param.pid_yaw_omega),
+        pid_pit_angle_(param.pid_pit_angle),
+        pid_pit_omega_(param.pid_pit_omega),
+        pid_neck_angle_(param.pid_neck_angle),
+        pid_neck_omega_(param.pid_neck_omega),
+        topic_yaw_angle_(
+            LibXR::Topic::CreateTopic<float>(param.yaw_angle_topic)),
+        topic_pit_angle_(
+            LibXR::Topic::CreateTopic<float>(param.pit_angle_topic)),
+        topic_neck_ext_(LibXR::Topic::CreateTopic<bool>(param.neck_ext_topic))
+  {
+    auto lost_cb = LibXR::Callback<uint32_t>::Create(
+        [](bool in_isr, NeckGimbal* self, uint32_t event_id)
+        {
+          UNUSED(in_isr);
+          UNUSED(event_id);
+          self->SetMode(Mode::RELAX);
+        },
+        this);
+
+    auto mode_cb = LibXR::Callback<uint32_t>::Create(
+        [](bool in_isr, NeckGimbal* self, uint32_t event_id)
+        {
+          UNUSED(in_isr);
+          self->SetMode(static_cast<Mode>(event_id));
+        },
+        this);
+
+    cmd_.GetEvent().Register(CMD::CMD_EVENT_LOST_CTRL, lost_cb);
+    cmd_.GetEvent().Register(CMD::CMD_EVENT_START_CTRL, lost_cb);
+
+    gimbal_event_.Register(static_cast<uint32_t>(Mode::RELAX), mode_cb);
+    gimbal_event_.Register(static_cast<uint32_t>(Mode::NORMAL), mode_cb);
+    gimbal_event_.Register(static_cast<uint32_t>(Mode::STRETCH), mode_cb);
+    gimbal_event_.Register(static_cast<uint32_t>(Mode::SHRINK), mode_cb);
+    gimbal_event_.Register(static_cast<uint32_t>(Mode::ENABLE), mode_cb);
+
+    thread_.Create(this, ThreadFunc, "NeckGimbal", task_stack_depth,
+                   param_.thread_priority);
+  }
+
+  LibXR::Event& GetEvent() { return gimbal_event_; }
+
+  void SetMode(Mode mode)
+  {
+    LibXR::Mutex::LockGuard lock(mutex_);
+    if (mode == Mode::RELAX)
+    {
+      kill_active_ = true;
+      if (requested_mode_ != Mode::RELAX)
+      {
+        requested_mode_ = Mode::RELAX;
+        mode_changed_ = true;
+      }
+      return;
+    }
+
+    if (mode == Mode::ENABLE)
+    {
+      kill_active_ = false;
+      if (requested_mode_ != desired_active_mode_)
+      {
+        requested_mode_ = desired_active_mode_;
+        mode_changed_ = true;
+      }
+      return;
+    }
+
+    desired_active_mode_ = mode;
+    if (!kill_active_ && requested_mode_ != desired_active_mode_)
+    {
+      requested_mode_ = desired_active_mode_;
+      mode_changed_ = true;
+    }
+  }
+
+  bool IsNeckExtended() const { return neck_extended_; }
+  void OnMonitor() {}
+
+ private:
+  static float WrapPi(float angle)
+  {
+    return std::remainderf(angle, static_cast<float>(LibXR::TWO_PI));
+  }
+
+  static void ThreadFunc(NeckGimbal* self) { self->RunLoop(); }
+
+  void ResetAllPids()
+  {
+    pid_yaw_angle_.Reset();
+    pid_yaw_omega_.Reset();
+    pid_pit_angle_.Reset();
+    pid_pit_omega_.Reset();
+    pid_neck_angle_.Reset();
+    pid_neck_omega_.Reset();
+  }
+
+  void DriveDMMotor(Motor& motor, const Motor::Feedback& fb, float torque_cmd,
+                    LibXR::PID<float>& pid_ang, LibXR::PID<float>& pid_vel)
+  {
+    if (fb.temp > 90.0f)
+    {
+      pid_ang.Reset();
+      pid_vel.Reset();
+      motor.Disable();
+      return;
+    }
+
+    if (fb.state == 0U)
+    {
+      pid_ang.Reset();
+      pid_vel.Reset();
+      motor.Enable();
+    }
+    else if (fb.state != 1U)
+    {
+      pid_ang.Reset();
+      pid_vel.Reset();
+      motor.ClearError();
+    }
+    else
+    {
+      Motor::MotorCmd cmd{};
+      cmd.mode = Motor::ControlMode::MODE_TORQUE;
+      cmd.torque = torque_cmd;
+      motor.Control(cmd);
+    }
+  }
+
+  void RunLoop()
+  {
+    LibXR::Topic::ASyncSubscriber<CMD::GimbalCMD> cmd_suber(
+        param_.gimbal_cmd_topic);
+    LibXR::Topic::ASyncSubscriber<LibXR::EulerAngle<float>> euler_suber(
+        param_.gimbal_euler_topic);
+    LibXR::Topic::ASyncSubscriber<Eigen::Matrix<float, 3, 1>> gyro_suber(
+        param_.gimbal_gyro_topic);
+
+    cmd_suber.StartWaiting();
+    euler_suber.StartWaiting();
+    gyro_suber.StartWaiting();
+
+    auto last_wake = LibXR::Timebase::GetMilliseconds();
+    auto last_step_us = LibXR::Timebase::GetMicroseconds();
+    LibXR::MicrosecondTimestamp last_euler_us = 0;
+    LibXR::MicrosecondTimestamp last_gyro_us = 0;
+    bool has_euler = false;
+    bool has_gyro = false;
+    bool was_enabled = false;
+    bool was_ai = false;
+    bool interlock_timeout_logged = false;
+
+    while (true)
+    {
+      const auto now_us = LibXR::Timebase::GetMicroseconds();
+      if (cmd_suber.Available())
+      {
+        cmd_data_ = cmd_suber.GetData();
+        cmd_suber.StartWaiting();
+      }
+      if (euler_suber.Available())
+      {
+        euler_ = euler_suber.GetData();
+        has_euler = true;
+        last_euler_us = now_us;
+        euler_suber.StartWaiting();
+      }
+      if (gyro_suber.Available())
+      {
+        gyro_ = gyro_suber.GetData();
+        has_gyro = true;
+        last_gyro_us = now_us;
+        gyro_suber.StartWaiting();
+      }
+
+      float dt = (now_us - last_step_us).ToSecondf();
+      last_step_us = now_us;
+      if (!std::isfinite(dt) || dt <= 0.0f || dt > 0.05f)
+      {
+        dt = 0.001f;
+      }
+
+      const bool yaw_ok = (motor_yaw_.Update() == LibXR::ErrorCode::OK);
+      const bool pit_ok = (motor_pit_.Update() == LibXR::ErrorCode::OK);
+      const bool neck_ok = (motor_neck_.Update() == LibXR::ErrorCode::OK);
+      const auto& fb_yaw = motor_yaw_.GetFeedback();
+      const auto& fb_pit = motor_pit_.GetFeedback();
+      const auto& fb_neck = motor_neck_.GetFeedback();
+
+      const float ins_yaw =
+          param_.yaw_imu_reverse ? -euler_.Yaw() : euler_.Yaw();
+      const float ins_pit =
+          param_.pit_imu_reverse ? -euler_.Pitch() : euler_.Pitch();
+      const float ins_yaw_gyro =
+          param_.yaw_imu_reverse ? -gyro_.z() : gyro_.z();
+      const float ins_pit_gyro =
+          param_.pit_imu_reverse ? -gyro_.y() : gyro_.y();
+
+      float yaw_rel = WrapPi(fb_yaw.position - param_.yaw_zero);
+      float pit_rel = WrapPi(fb_pit.position - param_.pit_zero);
+      topic_yaw_angle_.Publish(yaw_rel);
+      topic_pit_angle_.Publish(pit_rel);
+
+      const bool euler_fresh =
+          has_euler && ((now_us - last_euler_us).ToMillisecond() <= 100U);
+      const bool gyro_fresh =
+          has_gyro && ((now_us - last_gyro_us).ToMillisecond() <= 100U);
+      const bool ins_valid = euler_fresh && gyro_fresh &&
+                             std::isfinite(ins_yaw) &&
+                             std::isfinite(ins_pit) &&
+                             std::isfinite(ins_yaw_gyro) &&
+                             std::isfinite(ins_pit_gyro);
+      const bool motors_valid =
+          yaw_ok && pit_ok && neck_ok && std::isfinite(fb_yaw.position) &&
+          std::isfinite(fb_pit.position) && std::isfinite(fb_neck.position);
+
+      const bool yaw_centered = (yaw_rel > param_.yaw_center_lower) &&
+                                (yaw_rel < param_.yaw_center_upper);
+      bool neck_ext_now =
+          motors_valid && ins_valid &&
+          (fb_neck.position > param_.neck_angle_lower) &&
+          (fb_neck.position < param_.neck_angle_upper) &&
+          (ins_pit > param_.pit_min_angle - param_.neck_pit_tolerance) &&
+          (ins_pit < param_.pit_max_angle + param_.neck_pit_tolerance);
+
+      neck_extended_ = neck_ext_now;
+      topic_neck_ext_.Publish(neck_ext_now);
+
+      Mode mode_now = Mode::RELAX;
+      bool mode_edge = false;
+      {
+        LibXR::Mutex::LockGuard lock(mutex_);
+        mode_now = requested_mode_;
+        mode_edge = mode_changed_;
+        mode_changed_ = false;
+      }
+
+      const bool allow_enable =
+          (mode_now != Mode::RELAX) && motors_valid && ins_valid;
+
+      if (!allow_enable)
+      {
+        motor_yaw_.Relax();
+        motor_pit_.Relax();
+        motor_neck_.Relax();
+        ResetAllPids();
+        target_yaw_ = ins_valid ? ins_yaw : 0.0f;
+        target_pit_ = ins_valid ? ins_pit : 0.0f;
+        neck_ramp_val_ = fb_neck.position;
+        neck_ramp_target_ = fb_neck.position;
+        yaw_center_ramp_init_ = false;
+        was_enabled = false;
+        was_ai = false;
+        LibXR::Thread::SleepUntil(last_wake, 1);
+        continue;
+      }
+
+      if (!was_enabled)
+      {
+        target_yaw_ = ins_yaw;
+        target_pit_ = ins_pit;
+        neck_ramp_val_ = fb_neck.position;
+        neck_ramp_target_ = fb_neck.position;
+        yaw_center_ramp_init_ = false;
+        interlock_start_ms_ = LibXR::Timebase::GetMilliseconds();
+        interlock_timeout_logged = false;
+        ResetAllPids();
+        was_enabled = true;
+      }
+
+      if (mode_edge)
+      {
+        interlock_start_ms_ = LibXR::Timebase::GetMilliseconds();
+        interlock_timeout_logged = false;
+      }
+
+      float ff_yaw_omega = 0.0f;
+      float ff_pit_omega = 0.0f;
+
+      if (mode_now == Mode::NORMAL)
+      {
+        yaw_center_ramp_init_ = false;
+        neck_ramp_target_ = param_.neck_stretch_pos;
+
+        const bool ai_active =
+            (cmd_.GetCtrlMode() == CMD::Mode::CMD_AUTO_CTRL) &&
+            cmd_.GetAIGimbalStatus() && neck_ext_now;
+
+        if (ai_active != was_ai)
+        {
+          target_yaw_ = ins_yaw;
+          target_pit_ = ins_pit;
+          was_ai = ai_active;
+        }
+
+        if (neck_ext_now)
+        {
+          if (ai_active)
+          {
+            const float diff_to_ins = WrapPi(cmd_data_.yaw - ins_yaw);
+            if (std::fabs(diff_to_ins) < param_.ai_yaw_safe_gate)
+            {
+              const float delta_yaw = WrapPi(cmd_data_.yaw - target_yaw_);
+              const float max_yaw_step = param_.ai_yaw_rate * dt;
+              target_yaw_ += std::clamp(delta_yaw, -max_yaw_step, max_yaw_step);
+
+              const float delta_pit = cmd_data_.pit - target_pit_;
+              const float max_pit_step = param_.ai_pit_rate * dt;
+              target_pit_ += std::clamp(delta_pit, -max_pit_step, max_pit_step);
+
+              if (std::isfinite(cmd_data_.yaw_dot))
+              {
+                ff_yaw_omega = std::clamp(cmd_data_.yaw_dot,
+                                          -param_.ai_ff_omega_limit,
+                                          param_.ai_ff_omega_limit);
+              }
+              if (std::isfinite(cmd_data_.pit_dot))
+              {
+                ff_pit_omega = std::clamp(cmd_data_.pit_dot,
+                                          -param_.ai_ff_omega_limit,
+                                          param_.ai_ff_omega_limit);
+              }
+            }
+            else
+            {
+              target_yaw_ = ins_yaw;
+              target_pit_ = ins_pit;
+            }
+          }
+          else
+          {
+            target_yaw_ += cmd_data_.yaw * param_.manual_yaw_rate * dt;
+            target_pit_ += cmd_data_.pit * param_.manual_pit_rate * dt;
+          }
+        }
+
+        target_pit_ =
+            std::clamp(target_pit_, param_.pit_min_angle, param_.pit_max_angle);
+        target_yaw_ = ins_yaw + WrapPi(target_yaw_ - ins_yaw);
+      }
+      else
+      {
+        was_ai = false;
+        target_pit_ = std::clamp(param_.level_pitch, param_.pit_min_angle,
+                                 param_.pit_max_angle);
+
+        if (!yaw_center_ramp_init_)
+        {
+          yaw_center_ramp_val_ = WrapPi(ins_yaw - target_yaw_);
+          yaw_center_ramp_init_ = true;
+        }
+
+        const float center_delta = WrapPi(yaw_rel - yaw_center_ramp_val_);
+        const float center_step = param_.yaw_center_rate * dt;
+        yaw_center_ramp_val_ +=
+            std::clamp(center_delta, -center_step, center_step);
+        target_yaw_ = ins_yaw + WrapPi(-yaw_center_ramp_val_);
+
+        const bool pit_leveled =
+            std::fabs(ins_pit - target_pit_) < param_.neck_pit_tolerance;
+        const uint32_t elapsed_ms =
+            (LibXR::Timebase::GetMilliseconds() - interlock_start_ms_)
+                .ToMillisecond();
+        if (elapsed_ms > param_.interlock_timeout_ms)
+        {
+          neck_ramp_target_ = neck_ramp_val_;
+          if (!interlock_timeout_logged)
+          {
+            XR_LOG_WARN("NeckGimbal interlock timeout (%u ms), holding neck",
+                        static_cast<unsigned>(elapsed_ms));
+            interlock_timeout_logged = true;
+          }
+        }
+        else if (mode_now == Mode::STRETCH)
+        {
+          neck_ramp_target_ = param_.neck_stretch_pos;
+        }
+        else if (yaw_centered && pit_leveled)
+        {
+          neck_ramp_target_ = param_.neck_shrink_pos;
+        }
+        else
+        {
+          neck_ramp_target_ = neck_ramp_val_;
+        }
+      }
+
+      const float neck_delta = neck_ramp_target_ - neck_ramp_val_;
+      const float neck_step = param_.neck_ramp_rate * dt;
+      neck_ramp_val_ += std::clamp(neck_delta, -neck_step, neck_step);
+
+      // 串级 PID 计算
+      const float yaw_omega_sp = std::clamp(
+          pid_yaw_angle_.Calculate(target_yaw_, ins_yaw, dt) + ff_yaw_omega,
+          -param_.pid_yaw_angle.out_limit, param_.pid_yaw_angle.out_limit);
+      const float yaw_torque =
+          pid_yaw_omega_.Calculate(yaw_omega_sp, ins_yaw_gyro, dt);
+
+      const float pit_omega_sp = std::clamp(
+          pid_pit_angle_.Calculate(target_pit_, ins_pit, dt) + ff_pit_omega,
+          -param_.pid_pit_angle.out_limit, param_.pid_pit_angle.out_limit);
+      const float pit_torque =
+          pid_pit_omega_.Calculate(pit_omega_sp, ins_pit_gyro, dt);
+
+      const float neck_omega_sp =
+          pid_neck_angle_.Calculate(neck_ramp_val_, fb_neck.position, dt);
+      const float neck_torque =
+          pid_neck_omega_.Calculate(neck_omega_sp, fb_neck.omega, dt);
+
+      DriveDMMotor(motor_yaw_, fb_yaw, yaw_torque, pid_yaw_angle_,
+                   pid_yaw_omega_);
+      DriveDMMotor(motor_pit_, fb_pit, pit_torque, pid_pit_angle_,
+                   pid_pit_omega_);
+      DriveDMMotor(motor_neck_, fb_neck, neck_torque, pid_neck_angle_,
+                   pid_neck_omega_);
+
+      LibXR::Thread::SleepUntil(last_wake, 1);
+    }
+  }
+
+  Motor& motor_yaw_;
+  Motor& motor_pit_;
+  Motor& motor_neck_;
+  CMD& cmd_;
+  Param param_;
+
+  LibXR::PID<float> pid_yaw_angle_;
+  LibXR::PID<float> pid_yaw_omega_;
+  LibXR::PID<float> pid_pit_angle_;
+  LibXR::PID<float> pid_pit_omega_;
+  LibXR::PID<float> pid_neck_angle_;
+  LibXR::PID<float> pid_neck_omega_;
+
+  LibXR::Topic topic_yaw_angle_;
+  LibXR::Topic topic_pit_angle_;
+  LibXR::Topic topic_neck_ext_;
+
+  LibXR::Event gimbal_event_;
+  LibXR::Mutex mutex_;
+  Mode requested_mode_ = Mode::RELAX;
+  Mode desired_active_mode_ = Mode::NORMAL;
+  bool kill_active_ = true;
+  bool mode_changed_ = false;
+  bool neck_extended_ = false;
+
+  CMD::GimbalCMD cmd_data_{};
+  LibXR::EulerAngle<float> euler_{};
+  Eigen::Matrix<float, 3, 1> gyro_{0.0f, 0.0f, 0.0f};
+
+  float target_yaw_ = 0.0f;
+  float target_pit_ = 0.0f;
+  float yaw_center_ramp_val_ = 0.0f;
+  bool yaw_center_ramp_init_ = false;
+  float neck_ramp_target_ = 0.0f;
+  float neck_ramp_val_ = 0.0f;
+  LibXR::MillisecondTimestamp interlock_start_ms_ = 0;
+
+  LibXR::Thread thread_;
+};
