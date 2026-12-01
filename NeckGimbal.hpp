@@ -114,6 +114,8 @@ class NeckGimbal
                  ///< right-switch mode
   };
 
+  static Param DefaultParam() { return {}; }
+
   /**
    * @brief 构造 NeckGimbal，注册事件回调并创建 1 ms 控制线程
    *        Construct NeckGimbal, bind mode/CMD events, and spawn the 1 ms control thread
@@ -125,7 +127,7 @@ class NeckGimbal
    * @param param 控制器参数配置 / Controller parameter configuration
    */
   NeckGimbal(Motor& motor_yaw, Motor& motor_pit, Motor& motor_neck, CMD& cmd,
-             uint32_t task_stack_depth = 2048U, const Param& param = {})
+             uint32_t task_stack_depth = 2048U, const Param& param = DefaultParam())
       : motor_yaw_(motor_yaw),
         motor_pit_(motor_pit),
         motor_neck_(motor_neck),
