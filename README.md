@@ -69,3 +69,41 @@ modules:
 
 - **模块依赖 / Module dependencies**：`QDU-Robomaster/Motor@same-or-dev`、`QDU-Robomaster/CMD@same-or-dev`、`LibXR`；运行前需先构造 `MadgwickAHRS` 与 `CMD` 以创建对应 Topic。
 - **硬件要求 / Hardware requirements**：三颗配置完成的 CAN `Motor`（Yaw / Pitch / Neck）及提供 100 Hz+ 姿态与角速度的 `BMI088` + `MadgwickAHRS`。
+
+## 6. 动力学辨识与 MBC 参数整定 / Identification and MBC Tuning
+
+### 6.1 坐标系与安全上电顺序 / Coordinate Convention & Safe Bring-up
+
+- **统一约定**：Pitch 采用抬头为正（`NeckGimbal` 默认对 FLU IMU 欧拉角 Pitch 与陀螺仪 Y 轴取反）；`motor_pit` 与 IMU 须保持同向（如反向则在电机参数中设置 `reverse: true`）。
+- **上电验证顺序**：
+  1. 先置 `mbc.enable_pit = false`、`mbc.enable_yaw = false`，仅用串级 PID 与 `pit_lc = 0` 确认遥控/IMU/电机三者正方向一致；
+  2. 辨识并填入重力补偿 `pit_lc`、`pit_theta`，低增益确认重力前馈方向正确（抬放时手推手感轻且无反向拉偏）；
+  3. 再逐轴启用 `mbc.enable_pit = true` 与 `mbc.enable_yaw = true`。
+
+- **Coordinate convention**: Pitch uses elevation-positive (FLU IMU Euler pitch and gyro-Y are negated internally by default); keep motor sign aligned with IMU (`reverse: true` on `motor_pit` when needed).
+- **Bring-up order**: Verify RC/IMU/motor signs in PID mode (`mbc.enable_pit = false`, `mbc.enable_yaw = false`, `pit_lc = 0`) -> verify gravity feedforward sign -> enable `mbc` one axis at a time.
+
+### 6.2 刚体动力学参数辨识 / Rigid-Body Parameter Identification
+
+主线固件不包含在线辨识命令与逐拍日志。离线采数后按以下模型做最小二乘辨识（均在抬头为正坐标系下）：
+
+1. **重力前馈（静态力矩平衡）**：在多个 Pitch 角度悬停采数并拟合
+   $$\tau_g(\theta) = -\text{pit\_lc} \cdot \sin(\theta + \text{pit\_theta})$$
+2. **Pitch 惯量与摩擦**：减去重力前馈后做正弦扫频或梯形变速运动并拟合
+   $$\tau_{\text{pit}} - \tau_g(\theta) = j_{\text{pit}} \ddot{\theta} + \text{pit\_b}\,\dot{\theta} + \text{pit\_tc}\tanh\!\left(\frac{\dot{\theta}}{\text{fric\_eps}}\right)$$
+3. **Yaw 姿态相关惯量与摩擦**：在多个固定 Pitch 角度下做 Yaw 加减速/匀速扫描并拟合
+   $$J_{\text{yaw}}(\theta) = j_{\text{yaw0}} + j_{\text{yaw\_c2}}\cos(2\theta) + j_{\text{yaw\_s2}}\sin(2\theta)$$
+   $$\tau_{\text{yaw}} = J_{\text{yaw}}(\theta)\ddot{\psi} + J'_{\text{yaw}}(\theta)\dot{\theta}\dot{\psi} + \text{yaw\_b}\,\dot{\psi} + \text{yaw\_tc}\tanh\!\left(\frac{\dot{\psi}}{\text{fric\_eps}}\right)$$
+4. **耦合与底盘剥离选项**：`coupling = true` 开启离心/科氏项；`pit_yaw_acc`（即惯性积反作用系数 $-k_x$）默认 `0.0f`，仅实测显著时填入；`base_tau`（典型 `0.03f` s，设为 `0.0f` 关闭）用于对底盘运动低通估计后在关节摩擦中剔除底盘转动影响。
+
+### 6.3 闭环与 ESO 带宽整定 / Closed-Loop & ESO Bandwidth Tuning
+
+模型补偿后两轴等效为单位双积分器 $\ddot{q} = a$，因此增益与转动惯量解耦，可按目标自然频率 $\omega_n$（rad/s）和阻尼比 $\zeta$ 直接解析设定：
+
+- **状态反馈增益**：
+  $$\text{kp} = \omega_n^2, \qquad \text{kd} = 2\zeta\omega_n$$
+  - 例：期望 $\omega_n = 18\text{–}22\text{ rad/s}$、$\zeta = 0.8$ 时，对应 $\text{kp} = 324\text{–}484$、$\text{kd} = 28.8\text{–}35.2$；
+  - `pit_wmax` / `yaw_wmax` 限制由位置误差产生的前馈角速度上限（典型 `6.0` / `8.0` rad/s）。
+- **ESO 带宽 `wo`**：建议从 `20~25 rad/s` 起步，在保证无高频陀螺仪噪声放大/嗡鸣的前提下逐步提高（典型 `30~35 rad/s`，硬上限 `300 rad/s`）。
+- **力矩限幅与摩擦平滑**：`pit_torque_max` / `yaw_torque_max` 按电机与机构安全裕度设定（如 `2.5f` / `2.2f` N·m）；`fric_eps` 取 `0.10~0.20` rad/s，过小易在零速附近抖振。
+
