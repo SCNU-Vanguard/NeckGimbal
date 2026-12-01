@@ -28,171 +28,76 @@ depends:
 #include "timebase.hpp"
 #include "transform.hpp"
 
-/// NeckGimbal 配置参数 / Configuration parameters for NeckGimbal
-struct NeckGimbalParam
-{
-  LibXR::PID<float>::Param pid_yaw_angle = {
-      .k = 1.0f,
-      .p = 12.0f,
-      .i = 0.0f,
-      .d = 0.004f,
-      .i_limit = 0.0f,
-      .out_limit = 10.0f,
-      .cycle = true};  ///< Yaw 角度外环 PID / Yaw outer angle PID
-  LibXR::PID<float>::Param pid_yaw_omega = {
-      .k = 1.0f,
-      .p = 0.71f,
-      .i = 4.5f,
-      .d = 0.0f,
-      .i_limit = 0.333f,
-      .out_limit = 2.2f,
-      .cycle = false};  ///< Yaw 角速度内环 PID / Yaw inner angular velocity PID
-  LibXR::PID<float>::Param pid_pit_angle = {
-      .k = 1.0f,
-      .p = 18.0f,
-      .i = 0.0f,
-      .d = 0.003f,
-      .i_limit = 0.0f,
-      .out_limit = 10.0f,
-      .cycle = false};  ///< Pitch 角度外环 PID / Pitch outer angle PID
-  LibXR::PID<float>::Param pid_pit_omega = {
-      .k = 1.0f,
-      .p = 0.85f,
-      .i = 7.0f,
-      .d = 0.0f,
-      .i_limit = 0.357f,
-      .out_limit = 2.5f,
-      .cycle = false};  ///< Pitch 角速度内环 PID / Pitch inner angular velocity PID
-  LibXR::PID<float>::Param pid_neck_angle = {
-      .k = 1.0f,
-      .p = 13.5f,
-      .i = 0.0f,
-      .d = 0.035f,
-      .i_limit = 0.0f,
-      .out_limit = 10.0f,
-      .cycle = false};  ///< Neck 位置外环 PID / Neck outer position PID
-  LibXR::PID<float>::Param pid_neck_omega = {
-      .k = 1.0f,
-      .p = 3.6f,
-      .i = 30.0f,
-      .d = 0.0f,
-      .i_limit = 0.1f,
-      .out_limit = 4.0f,
-      .cycle = false};  ///< Neck 速度内环 PID / Neck inner velocity PID
-
-  float neck_mit_kp = 60.0f;  ///< 脖子 MIT 位置刚度 / Neck MIT position stiffness
-  float neck_mit_kd = 2.0f;   ///< 脖子 MIT 速度阻尼 / Neck MIT velocity damping
-
-  float yaw_zero = 0.0f;  ///< Yaw 机械零点 (rad) / Yaw mechanical zero angle (rad)
-  float pit_zero = 0.0f;  ///< Pitch 机械零点 (rad) / Pitch mechanical zero angle (rad)
-  float pit_max_angle =
-      0.35f;  ///< Pitch 仰角上限 (rad) / Pitch max elevation limit (rad)
-  float pit_min_angle =
-      -0.11f;  ///< Pitch 俯角下限 (rad) / Pitch min depression limit (rad)
-  float level_pitch = 0.058268439f;  ///< 归中/缩头时的水平 Pitch (rad) / Leveled Pitch
-                                     ///< target during centering/shrink (rad)
-
-  float neck_stretch_pos =
-      0.0f;  ///< 伸头位置目标 (rad) / Neck extended target position (rad)
-  float neck_shrink_pos =
-      0.8f;  ///< 缩头位置目标 (rad) / Neck retracted target position (rad)
-  float neck_angle_upper =
-      0.20f;  ///< 伸出到位判定上限 (rad) / Upper angle bound for neck_extended (rad)
-  float neck_angle_lower =
-      -0.23f;  ///< 伸出到位判定下限 (rad) / Lower angle bound for neck_extended (rad)
-  float neck_pit_tolerance =
-      0.03f;  ///< Pitch 到位/允许容差 (rad) / Pitch tolerance for interlock window (rad)
-  float yaw_center_upper =
-      0.131f;  ///< Yaw 归中窗口上限 (rad) / Upper Yaw bound for centering window (rad)
-  float yaw_center_lower =
-      -0.07f;  ///< Yaw 归中窗口下限 (rad) / Lower Yaw bound for centering window (rad)
-
-  float yaw_center_rate =
-      3.0f;  ///< Yaw 归中斜坡速率 (rad/s) / Yaw centering ramp rate (rad/s)
-  float neck_ramp_rate =
-      3.0f;  ///< 升降脖子斜坡速率 (rad/s) / Neck motion ramp rate (rad/s)
-  float manual_yaw_rate =
-      3.96f;  ///< 手操 Yaw 最大速率 (rad/s) / Manual Yaw rate scale (rad/s)
-  float manual_pit_rate =
-      1.32f;  ///< 手操 Pitch 最大速率 (rad/s) / Manual Pitch rate scale (rad/s)
-  float ai_yaw_rate =
-      8.0f;  ///< 自瞄 Yaw 追踪限速 (rad/s) / AI Yaw tracking slew rate limit (rad/s)
-  float ai_pit_rate =
-      2.5f;  ///< 自瞄 Pitch 追踪限速 (rad/s) / AI Pitch tracking slew rate limit (rad/s)
-  float ai_yaw_safe_gate =
-      1.5708f;  ///< 自瞄 Yaw 跳变安全门限 (rad) / AI Yaw innovation safety gate (rad)
-  float ai_ff_omega_limit = 8.0f;   ///< 自瞄前馈角速度限幅 (rad/s) / AI feedforward
-                                    ///< angular velocity clamp (rad/s)
-  float ai_ff_accel_limit = 80.0f;  ///< 自瞄前馈角加速度限幅 (rad/s^2) / AI feedforward
-                                    ///< angular acceleration clamp (rad/s^2)
-
-  bool pit_imu_reverse =
-      false;  ///< 是否反转 Pitch IMU 符号 / Reverse Pitch IMU feedback sign
-  bool yaw_imu_reverse =
-      false;  ///< 是否反转 Yaw IMU 符号 / Reverse Yaw IMU feedback sign
-  uint32_t interlock_timeout_ms =
-      5000U;  ///< 伸/缩脖子联锁超时 (ms) / Neck extend/retract interlock timeout (ms)
-
-  float pit_lc = 0.66709f;   ///< Pitch 重力补偿幅值 (N·m) / Pitch gravity torque
-                             ///< amplitude (N·m)
-  float pit_theta = -2.7891f;  ///< Pitch 重心偏置角 (rad) / Pitch CoM phase angle (rad)
-  GimbalMbc::Param mbc = {
-      .enable_pit = true,
-      .enable_yaw = true,
-      .j_pit = 0.011925f,
-      .j_yaw0 = 0.047744f,
-      .j_yaw_c2 = -0.029165f,
-      .j_yaw_s2 = -0.0094769f,
-      .pit_kp = 484.0f,
-      .pit_kd = 35.2f,
-      .pit_wo = 35.0f,
-      .pit_wmax = 6.0f,
-      .yaw_kp = 324.0f,
-      .yaw_kd = 28.8f,
-      .yaw_wo = 30.0f,
-      .yaw_wmax = 8.0f,
-      .pit_b = 0.0f,
-      .pit_tc = 0.17298f,
-      .yaw_b = 0.022967f,
-      .yaw_tc = 0.10159f,
-      .fric_eps = 0.15f,
-      .pit_torque_max = 2.5f,
-      .yaw_torque_max = 2.2f,
-      .pit_yaw_acc = 0.0f,
-      .base_tau = 0.03f,
-      .coupling = true};  ///< 云台模型补偿控制器参数 / Model-based gimbal controller
-                          ///< parameters
-
-  const char* gimbal_cmd_topic =
-      "gimbal_cmd";  ///< 订阅云台控制指令 Topic / Subscribed gimbal command topic
-  const char* gimbal_euler_topic =
-      "gimbal_euler";  ///< 订阅云台欧拉角 Topic / Subscribed gimbal Euler topic
-  const char* gimbal_gyro_topic =
-      "gimbal_gyro";  ///< 订阅云台陀螺仪 Topic / Subscribed gimbal gyro topic
-  const char* yaw_angle_topic = "yawmotor_angle";  ///< 发布 Yaw 相对零点角度 Topic /
-                                                   ///< Published Yaw relative angle topic
-  const char* pit_angle_topic =
-      "pitchmotor_angle";  ///< 发布 Pitch 相对零点角度 Topic / Published Pitch relative
-                           ///< angle topic
-  const char* neck_ext_topic = "neck_extended";  ///< 发布脖子伸出就绪标志 Topic /
-                                                 ///< Published neck-extended state topic
-
-  LibXR::Thread::Priority thread_priority =
-      LibXR::Thread::Priority::HIGH;  ///< 控制线程优先级 / Control thread priority
-};
-
 /**
  * @brief 两轴云台与 J4310 升降脖子一体化控制模块
  *        Integrated 2-axis gimbal and J4310 lifting neck controller module
- * @note 1 ms 固定周期执行串级 PID、DM 电机状态机及缩颈联锁（先放平 Pitch 并使 Yaw
- * 回中，再允许缩颈）。 Runs a 1 ms periodic cascade PID, DM motor state FSM, and retract
- * interlock (level Pitch + center Yaw before retracting).
+ * @note 1 ms 固定周期执行串级 PID / 模型前馈与 ESO（GimbalMbc）、DM 电机状态机及缩颈联锁
+ *       （先放平 Pitch 并使 Yaw 回中，再允许缩颈）。
+ *       Runs a 1 ms periodic cascade PID / model feedforward & ESO (GimbalMbc), DM motor
+ *       state FSM, and retract interlock (level Pitch + center Yaw before retracting).
  */
 class NeckGimbal
 {
  public:
-  /// 模块参数结构体别名 / Module parameter struct alias
-  using Param = NeckGimbalParam;
+  /**
+   * @brief NeckGimbal 配置参数（单车标定值由 BSP 的 xrobot.yaml 注入）
+   *        Configuration parameters for NeckGimbal (per-robot calibrated values are
+   *        supplied by the BSP's xrobot.yaml)
+   */
+  struct Param
+  {
+    LibXR::PID<float>::Param pid_yaw_angle{};  ///< Yaw 角度外环 PID / Yaw outer angle PID
+    LibXR::PID<float>::Param pid_yaw_omega{};  ///< Yaw 角速度内环 PID / Yaw inner angular velocity PID
+    LibXR::PID<float>::Param pid_pit_angle{};  ///< Pitch 角度外环 PID / Pitch outer angle PID
+    LibXR::PID<float>::Param pid_pit_omega{};  ///< Pitch 角速度内环 PID / Pitch inner angular velocity PID
+    LibXR::PID<float>::Param pid_neck_angle{};  ///< Neck 位置外环 PID / Neck outer position PID
+    LibXR::PID<float>::Param pid_neck_omega{};  ///< Neck 速度内环 PID / Neck inner velocity PID
+
+    float neck_mit_kp = 0.0f;  ///< 脖子 MIT 位置刚度（>0 时启用 MIT）/ Neck MIT position stiffness (enables MIT when >0)
+    float neck_mit_kd = 0.0f;  ///< 脖子 MIT 速度阻尼 / Neck MIT velocity damping
+
+    float yaw_zero = 0.0f;       ///< Yaw 机械零点 (rad) / Yaw mechanical zero angle (rad)
+    float pit_zero = 0.0f;       ///< Pitch 机械零点 (rad) / Pitch mechanical zero angle (rad)
+    float pit_max_angle = 0.0f;  ///< Pitch 仰角上限 (rad) / Pitch max elevation limit (rad)
+    float pit_min_angle = 0.0f;  ///< Pitch 俯角下限 (rad) / Pitch min depression limit (rad)
+    float level_pitch = 0.0f;    ///< 归中/缩头时的水平 Pitch (rad) / Leveled Pitch target during centering/shrink (rad)
+
+    float neck_stretch_pos = 0.0f;  ///< 伸头位置目标 (rad) / Neck extended target position (rad)
+    float neck_shrink_pos = 0.0f;   ///< 缩头位置目标 (rad) / Neck retracted target position (rad)
+    float neck_angle_upper = 0.0f;  ///< 伸出到位判定上限 (rad) / Upper angle bound for neck_extended (rad)
+    float neck_angle_lower = 0.0f;  ///< 伸出到位判定下限 (rad) / Lower angle bound for neck_extended (rad)
+    float neck_pit_tolerance = 0.03f;  ///< Pitch 到位/允许容差 (rad) / Pitch tolerance for interlock window (rad)
+    float yaw_center_upper = 0.0f;  ///< Yaw 归中窗口上限 (rad) / Upper Yaw bound for centering window (rad)
+    float yaw_center_lower = 0.0f;  ///< Yaw 归中窗口下限 (rad) / Lower Yaw bound for centering window (rad)
+
+    float yaw_center_rate = 3.0f;     ///< Yaw 归中斜坡速率 (rad/s) / Yaw centering ramp rate (rad/s)
+    float neck_ramp_rate = 3.0f;      ///< 升降脖子斜坡速率 (rad/s) / Neck motion ramp rate (rad/s)
+    float manual_yaw_rate = 3.0f;     ///< 手操 Yaw 最大速率 (rad/s) / Manual Yaw rate scale (rad/s)
+    float manual_pit_rate = 1.5f;     ///< 手操 Pitch 最大速率 (rad/s) / Manual Pitch rate scale (rad/s)
+    float ai_yaw_rate = 8.0f;         ///< 自瞄 Yaw 追踪限速 (rad/s) / AI Yaw tracking slew rate limit (rad/s)
+    float ai_pit_rate = 2.5f;         ///< 自瞄 Pitch 追踪限速 (rad/s) / AI Pitch tracking slew rate limit (rad/s)
+    float ai_yaw_safe_gate = 1.5708f;   ///< 自瞄 Yaw 跳变安全门限 (rad) / AI Yaw innovation safety gate (rad)
+    float ai_ff_omega_limit = 8.0f;     ///< 自瞄前馈角速度限幅 (rad/s) / AI feedforward angular velocity clamp (rad/s)
+    float ai_ff_accel_limit = 80.0f;    ///< 自瞄前馈角加速度限幅 (rad/s^2) / AI feedforward angular acceleration clamp (rad/s^2)
+
+    bool pit_imu_reverse = false;  ///< 是否反转 Pitch IMU 符号 / Reverse Pitch IMU feedback sign
+    bool yaw_imu_reverse = false;  ///< 是否反转 Yaw IMU 符号 / Reverse Yaw IMU feedback sign
+    uint32_t interlock_timeout_ms = 5000U;  ///< 伸/缩脖子联锁超时 (ms) / Neck extend/retract interlock timeout (ms)
+
+    float pit_lc = 0.0f;     ///< Pitch 重力补偿幅值 (N·m) / Pitch gravity torque amplitude (N·m)
+    float pit_theta = 0.0f;  ///< Pitch 重心偏置角 (rad) / Pitch CoM phase angle (rad)
+    GimbalMbc::Param mbc{};  ///< 云台模型补偿控制器参数 / Model-based gimbal controller parameters
+
+    const char* gimbal_cmd_topic = "gimbal_cmd";      ///< 订阅云台控制指令 Topic / Subscribed gimbal command topic
+    const char* gimbal_euler_topic = "gimbal_euler";  ///< 订阅云台欧拉角 Topic / Subscribed gimbal Euler topic
+    const char* gimbal_gyro_topic = "gimbal_gyro";    ///< 订阅云台陀螺仪 Topic / Subscribed gimbal gyro topic
+    const char* yaw_angle_topic = "yawmotor_angle";   ///< 发布 Yaw 相对零点角度 Topic / Published Yaw relative angle topic
+    const char* pit_angle_topic = "pitchmotor_angle"; ///< 发布 Pitch 相对零点角度 Topic / Published Pitch relative angle topic
+    const char* neck_ext_topic = "neck_extended";     ///< 发布脖子伸出就绪标志 Topic / Published neck-extended state topic
+
+    LibXR::Thread::Priority thread_priority =
+        LibXR::Thread::Priority::HIGH;  ///< 控制线程优先级 / Control thread priority
+  };
 
   /// 云台与升降脖子工作模式 / Gimbal and lifting neck operating modes
   enum class Mode : uint8_t
@@ -220,7 +125,7 @@ class NeckGimbal
    * @param param 控制器参数配置 / Controller parameter configuration
    */
   NeckGimbal(Motor& motor_yaw, Motor& motor_pit, Motor& motor_neck, CMD& cmd,
-             uint32_t task_stack_depth = 2048U, const Param& param = Param{})
+             uint32_t task_stack_depth = 2048U, const Param& param = {})
       : motor_yaw_(motor_yaw),
         motor_pit_(motor_pit),
         motor_neck_(motor_neck),
