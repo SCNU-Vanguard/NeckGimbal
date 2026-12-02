@@ -28,11 +28,11 @@ NeckGimbal(Motor& motor_yaw, Motor& motor_pit, Motor& motor_neck, CMD& cmd,
 - `pid_yaw_angle` / `pid_yaw_omega` / `pid_pit_angle` / `pid_pit_omega` / `pid_neck_angle` / `pid_neck_omega`：三轴串级角位置与角速度 PID 参数（`GimbalMbc` 失能轴时作为回退环）。 / Cascade outer-angle and inner-rate PID parameters for Yaw, Pitch, and Neck (fallback loop when `GimbalMbc` is disabled for an axis).
 - `neck_mit_kp` / `neck_mit_kd` (`float`, 默认 `0.0f`)：脖子 `MODE_MIT` 位置刚度与速度阻尼；`neck_mit_kp > 0` 时启用 MIT 位置+速度控制，否则回退串级 PID。 / Neck `MODE_MIT` position stiffness and damping; uses MIT control when `neck_mit_kp > 0`.
 - `yaw_zero` / `pit_zero` (`float`, 默认 `0.0f`)：Yaw / Pitch 电机机械零点偏置 (rad)。 / Mechanical zero angle offsets in radians.
-- `pit_min_angle` / `pit_max_angle` / `level_pitch` (`float`, 默认 `0.0f`)：Pitch 限位及缩/伸脖子时的水平目标角 (rad，抬头为正)。 / Pitch limits and leveled Pitch angle in radians (elevation-positive).
+- `pit_min_angle` / `pit_max_angle` / `level_pitch` (`float`, 默认 `0.0f`)：Pitch 限位及缩/伸脖子时的水平目标角 (rad，采用标准 FLU，抬头为负、低头为正)。 / Pitch limits and leveled Pitch angle in radians (strict FLU, nose-up negative).
 - `neck_stretch_pos` / `neck_shrink_pos` / `neck_angle_lower` / `neck_angle_upper` (`float`, 默认 `0.0f`)：脖子展开/收缩位置目标与有效伸出窗口 (rad)。 / Neck stretch/shrink setpoints and extended detection bounds (rad).
 - `yaw_center_lower` / `yaw_center_upper` / `neck_pit_tolerance` / `interlock_timeout_ms`：缩颈归中判据与联锁超时阈值 (ms)。 / Centering window tolerances and interlock timeout (ms).
 - `ai_ff_omega_limit` / `ai_ff_accel_limit` (`float`, 默认 `8.0f` / `80.0f`)：自瞄前馈角速度 (rad/s) 与角加速度 (rad/s^2) 限幅。 / AI feedforward velocity and acceleration clamps.
-- `yaw_imu_reverse` / `pit_imu_reverse` (`bool`, 默认 `false`)：IMU 反馈符号取反开关（默认假定 IMU 原始输出为 FLU，内部对 Pitch / gyro-Y 取反以匹配抬头为正）。 / Sign reversal flags for IMU Yaw/Pitch channels.
+- `yaw_imu_reverse` / `pit_imu_reverse` (`bool`, 默认 `false`)：IMU 反馈符号取反开关（默认假定 IMU 原始输出已为标准 FLU，不额外取反）。 / Sign reversal flags for IMU Yaw/Pitch channels (strict FLU expected by default).
 - `pit_lc` / `pit_theta` (`float`, 默认 `0.0f`)：Pitch 重力前馈幅值 (N·m) 与重心偏置角 (rad)。 / Pitch gravity compensation amplitude and CoM phase angle.
 - `mbc` (`GimbalMbc::Param`, 默认全零关闭)：刚体动力学前馈 + ESO 模型补偿控制参数（`enable_pit` / `enable_yaw` 开启后启用）。 / Rigid-body model feedforward + ESO parameters (`GimbalMbc::Param`).
 - `gimbal_cmd_topic` / `gimbal_euler_topic` / `gimbal_gyro_topic` / `yaw_angle_topic` / `pit_angle_topic` / `neck_ext_topic`：订阅与发布 Topic 名称。 / Subscribed and published Topic names.
@@ -74,18 +74,18 @@ modules:
 
 ### 6.1 坐标系与安全上电顺序 / Coordinate Convention & Safe Bring-up
 
-- **统一约定**：Pitch 采用抬头为正（`NeckGimbal` 默认对 FLU IMU 欧拉角 Pitch 与陀螺仪 Y 轴取反）；`motor_pit` 与 IMU 须保持同向（如反向则在电机参数中设置 `reverse: true`）。
+- **统一约定**：Pitch 采用标准 FLU（抬头为负、低头为正；`NeckGimbal` 默认直接使用 FLU IMU 欧拉角 Pitch 与陀螺仪 Y 轴，不默认取反）；`motor_pit` 与 IMU 须保持同向（如反向则在电机参数中设置 `reverse: true`）。
 - **上电验证顺序**：
   1. 先置 `mbc.enable_pit = false`、`mbc.enable_yaw = false`，仅用串级 PID 与 `pit_lc = 0` 确认遥控/IMU/电机三者正方向一致；
   2. 辨识并填入重力补偿 `pit_lc`、`pit_theta`，低增益确认重力前馈方向正确（抬放时手推手感轻且无反向拉偏）；
   3. 再逐轴启用 `mbc.enable_pit = true` 与 `mbc.enable_yaw = true`。
 
-- **Coordinate convention**: Pitch uses elevation-positive (FLU IMU Euler pitch and gyro-Y are negated internally by default); keep motor sign aligned with IMU (`reverse: true` on `motor_pit` when needed).
+- **Coordinate convention**: Pitch uses strict FLU (nose-up negative, nose-down positive; FLU IMU Euler pitch and gyro-Y are used directly by default); keep motor sign aligned with IMU (`reverse: true` on `motor_pit` when needed).
 - **Bring-up order**: Verify RC/IMU/motor signs in PID mode (`mbc.enable_pit = false`, `mbc.enable_yaw = false`, `pit_lc = 0`) -> verify gravity feedforward sign -> enable `mbc` one axis at a time.
 
 ### 6.2 刚体动力学参数辨识 / Rigid-Body Parameter Identification
 
-主线固件不包含在线辨识命令与逐拍日志。离线采数后按以下模型做最小二乘辨识（均在抬头为正坐标系下）：
+主线固件不包含在线辨识命令与逐拍日志。离线采数后按以下模型做最小二乘辨识（均在标准 FLU 坐标系下）：
 
 1. **重力前馈（静态力矩平衡）**：在多个 Pitch 角度悬停采数并拟合
    $$\tau_g(\theta) = -\text{pit\_lc} \cdot \sin(\theta + \text{pit\_theta})$$

@@ -509,9 +509,9 @@ class NeckGimbal
       const auto& fb_neck = motor_neck_.GetFeedback();
 
       const float ins_yaw = param_.yaw_imu_reverse ? -euler_.Yaw() : euler_.Yaw();
-      const float ins_pit = param_.pit_imu_reverse ? euler_.Pitch() : -euler_.Pitch();
+      const float ins_pit = param_.pit_imu_reverse ? -euler_.Pitch() : euler_.Pitch();
       const float ins_yaw_gyro = param_.yaw_imu_reverse ? -gyro_.z() : gyro_.z();
-      const float ins_pit_gyro = param_.pit_imu_reverse ? gyro_.y() : -gyro_.y();
+      const float ins_pit_gyro = param_.pit_imu_reverse ? -gyro_.y() : gyro_.y();
 
       float yaw_rel = WrapPi(fb_yaw.position - param_.yaw_zero);
       float pit_rel = WrapPi(fb_pit.position - param_.pit_zero);
