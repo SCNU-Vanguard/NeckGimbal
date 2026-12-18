@@ -2,6 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+
+#ifdef ENABLE_CHASSIS_DEBUG
+#include "chassis_debug.hpp"
+#endif
 
 /**
  * @brief 云台模型补偿控制器：刚体模型补偿、状态反馈与扩张状态观测器（ESO）。
@@ -89,6 +94,8 @@ class GimbalMbc
                      ///< on the world rate
     bool coupling;   ///< 补偿两轴的离心与科氏项 / Compensate the centrifugal and Coriolis
                      ///< terms
+    float yaw_eso_gain = 1.0f;  ///< Yaw 扰动补偿比例 [0, 1]
+    float yaw_eso_max = std::numeric_limits<float>::max();  ///< 补偿限幅 (rad/s²)
   };
 
   /**
@@ -121,7 +128,7 @@ class GimbalMbc
                     ///< Yaw feedforward torque (N·m)
     float fb_yaw;   ///< Yaw 状态反馈力矩 (N·m)：J_yaw * kd * (w_d - w)
                     ///< Yaw state feedback torque (N·m)
-    float eso_yaw;  ///< Yaw ESO 扰动抵消力矩 (N·m)：-J_yaw * z2
+    float eso_yaw;  ///< Yaw ESO 扰动抵消力矩 (N·m)：-J_yaw * eso_comp
                     ///< Yaw ESO compensation torque (N·m)
   };
 
@@ -146,6 +153,8 @@ class GimbalMbc
            p.j_yaw0 > std::hypot(p.j_yaw_c2, p.j_yaw_s2) && p.pit_kp >= 0.0f &&
            p.pit_kd > 0.0f && p.yaw_kp >= 0.0f && p.yaw_kd > 0.0f && p.pit_wo >= 0.0f &&
            p.pit_wo <= MAX_WO && p.yaw_wo >= 0.0f && p.yaw_wo <= MAX_WO &&
+           p.yaw_eso_gain >= 0.0f && p.yaw_eso_gain <= 1.0f &&
+           finite(p.yaw_eso_max) && p.yaw_eso_max >= 0.0f &&
            p.pit_wmax > 0.0f && p.yaw_wmax > 0.0f && p.pit_b >= 0.0f &&
            p.pit_tc >= 0.0f && p.yaw_b >= 0.0f && p.yaw_tc >= 0.0f && p.fric_eps > 0.0f &&
            p.pit_torque_max > 0.0f && p.yaw_torque_max > 0.0f && finite(p.pit_kp) &&
@@ -240,6 +249,10 @@ class GimbalMbc
     // base rates
     Observe(pit_z1_, pit_z2_, pit_a_, wp, param_.pit_wo, dt);
     Observe(yaw_z1_, yaw_z2_, yaw_a_, wy, param_.yaw_wo, dt);
+#ifdef ENABLE_CHASSIS_DEBUG
+    // Capture the previous acceleration before this step replaces yaw_a_.
+    ChassisDebug::CaptureYawEso(yaw_z1_, yaw_z2_, yaw_a_, wy, param_.yaw_wo, dt);
+#endif
     TrackBase(dt, wp, wy, pit_joint, yaw_joint_rate);
 
     // 3. Yaw 轴：饱和位置误差生成目标角速度 w_d，叠加摩擦/科氏前馈与 ESO 扰动抵消 z2
@@ -254,7 +267,12 @@ class GimbalMbc
     {
       extra += djy * wp * wy;
     }
-    float raw = jy * (ref.yaw_ddot + fb - yaw_z2_) + extra;
+    // 只限制补偿，不改变观测器状态；零增益时完全旁路补偿。
+    const float eso_comp = param_.yaw_eso_gain > 0.0f
+                               ? std::clamp(param_.yaw_eso_gain * yaw_z2_,
+                                            -param_.yaw_eso_max, param_.yaw_eso_max)
+                               : 0.0f;
+    float raw = jy * (ref.yaw_ddot + fb - eso_comp) + extra;
     out_yaw = std::clamp(raw, -param_.yaw_torque_max, param_.yaw_torque_max);
     // 反算限幅后实际施加的 Yaw 角加速度，供 ESO 下一拍预测与 Pitch 交叉项使用
     // Back-calculate applied yaw acceleration for next-tick ESO and pitch cross-coupling
@@ -263,7 +281,10 @@ class GimbalMbc
     jy_ = jy;
     terms_.ff_yaw = jy * ref.yaw_ddot + extra;
     terms_.fb_yaw = jy * fb;
-    terms_.eso_yaw = -jy * yaw_z2_;
+    terms_.eso_yaw = -jy * eso_comp;
+#ifdef ENABLE_CHASSIS_DEBUG
+    ChassisDebug::CaptureYawComp(param_.yaw_eso_gain, eso_comp, terms_.eso_yaw);
+#endif
 
     // 4. Pitch 轴：重力前馈 + 关节摩擦 + 离心与惯性积交叉耦合 + ESO 扰动抵消
     // 4. Pitch axis: gravity FF + joint friction + centrifugal/inertia-product coupling +
