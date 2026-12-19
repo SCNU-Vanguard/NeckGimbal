@@ -96,6 +96,9 @@ class GimbalMbc
                      ///< terms
     float yaw_eso_gain = 1.0f;  ///< Yaw 扰动补偿比例 [0, 1]
     float yaw_eso_max = std::numeric_limits<float>::max();  ///< 补偿限幅 (rad/s²)
+    /// Pitch ESO 补偿力矩的对称限幅 (N·m)，0 表示只观测、不补偿。
+    /// Symmetric Pitch ESO torque limit (N·m); zero keeps observation without compensation.
+    float pit_eso_torque_max = std::numeric_limits<float>::max();
   };
 
   /**
@@ -122,8 +125,8 @@ class GimbalMbc
                     ///< Pitch feedforward torque (N·m)
     float fb_pit;   ///< Pitch 状态反馈力矩 (N·m)：J * kd * (w_d - w)
                     ///< Pitch state feedback torque (N·m)
-    float eso_pit;  ///< Pitch ESO 扰动抵消力矩 (N·m)：-J * z2
-                    ///< Pitch ESO compensation torque (N·m)
+    float eso_pit;  ///< 限幅后的 Pitch ESO 补偿力矩 (N·m)
+                    ///< Pitch ESO compensation torque after its own clamp (N·m)
     float ff_yaw;   ///< Yaw 前馈力矩 (N·m)：J_yaw * ref_ddot + 耦合 + 摩擦
                     ///< Yaw feedforward torque (N·m)
     float fb_yaw;   ///< Yaw 状态反馈力矩 (N·m)：J_yaw * kd * (w_d - w)
@@ -155,6 +158,7 @@ class GimbalMbc
            p.pit_wo <= MAX_WO && p.yaw_wo >= 0.0f && p.yaw_wo <= MAX_WO &&
            p.yaw_eso_gain >= 0.0f && p.yaw_eso_gain <= 1.0f &&
            finite(p.yaw_eso_max) && p.yaw_eso_max >= 0.0f &&
+           finite(p.pit_eso_torque_max) && p.pit_eso_torque_max >= 0.0f &&
            p.pit_wmax > 0.0f && p.yaw_wmax > 0.0f && p.pit_b >= 0.0f &&
            p.pit_tc >= 0.0f && p.yaw_b >= 0.0f && p.yaw_tc >= 0.0f && p.fric_eps > 0.0f &&
            p.pit_torque_max > 0.0f && p.yaw_torque_max > 0.0f && finite(p.pit_kp) &&
@@ -299,7 +303,10 @@ class GimbalMbc
       extra -= 0.5f * djy * wy * wy;
     }
     extra += param_.pit_yaw_acc * yaw_a_;
-    raw = param_.j_pit * (ref.pit_ddot + fb - pit_z2_) + extra;
+    const float pit_eso_torque =
+        std::clamp(-param_.j_pit * pit_z2_, -param_.pit_eso_torque_max,
+                   param_.pit_eso_torque_max);
+    raw = param_.j_pit * (ref.pit_ddot + fb) + extra + pit_eso_torque;
     out_pit = std::clamp(raw, -param_.pit_torque_max, param_.pit_torque_max);
     // 反算限幅后实际施加的 Pitch 角加速度供 ESO 下一拍预测
     // Back-calculate applied pitch acceleration for the next ESO update
@@ -307,7 +314,7 @@ class GimbalMbc
     pit_extra_ = extra;
     terms_.ff_pit = param_.j_pit * ref.pit_ddot + extra - gravity;
     terms_.fb_pit = param_.j_pit * fb;
-    terms_.eso_pit = -param_.j_pit * pit_z2_;
+    terms_.eso_pit = pit_eso_torque;
   }
 
   /**
