@@ -236,9 +236,28 @@ class GimbalMbc
     const float djy = -2.0f * param_.j_yaw_c2 * s2 + 2.0f * param_.j_yaw_s2 * c2;
 
     // 2. 使用上一拍实际施加加速度 a_prev 更新双轴线性 ESO，并低通估计底盘运动角速度
+    //    Pitch 在静摩擦死区内且静止（含机架微震底噪内）时冻结 z2 积分，防止减速箱静摩擦诱发黏滑极限环
     // 2. Update both 2nd-order linear ESOs using previous applied acceleration and track
-    // base rates
-    Observe(pit_z1_, pit_z2_, pit_a_, wp, param_.pit_wo, dt);
+    // base rates; freeze pitch ESO z2 inside static deadband to prevent stick-slip
+    constexpr float PIT_ESO_FREEZE_ERR = 0.005f;   ///< 约 0.286 deg（可接住冲破静摩擦后的刹停落点）
+    constexpr float PIT_ESO_FREEZE_RATE = 0.12f;   ///< 约 6.88 deg/s（完全覆盖雷达 75Hz 微震毛刺，防止偷积）
+    constexpr float PIT_ESO_FREEZE_REF = 0.05f;    ///< 目标几乎静止时才冻结
+    const bool freeze_pit_eso = (std::fabs(pit_err) < PIT_ESO_FREEZE_ERR) &&
+                                (std::fabs(wp) < PIT_ESO_FREEZE_RATE) &&
+                                (std::fabs(ref.pit_dot) < PIT_ESO_FREEZE_REF);
+    if (freeze_pit_eso)
+    {
+      pit_z1_ = wp;
+    }
+    else
+    {
+      Observe(pit_z1_, pit_z2_, pit_a_, wp, param_.pit_wo, dt);
+      // 限制 Pitch ESO 扰动力矩幅值（±0.90 Nm），兼顾抗外力刚性与松手防大幅超调
+      // Clamp pitch ESO disturbance torque (±0.90 Nm) to balance stiffness and anti-windup
+      constexpr float PIT_ESO_TORQUE_MAX = 0.90f;
+      const float pit_z2_max = PIT_ESO_TORQUE_MAX / std::max(param_.j_pit, 1e-4f);
+      pit_z2_ = std::clamp(pit_z2_, -pit_z2_max, pit_z2_max);
+    }
     Observe(yaw_z1_, yaw_z2_, yaw_a_, wy, param_.yaw_wo, dt);
     TrackBase(dt, wp, wy, pit_joint, yaw_joint_rate);
 
